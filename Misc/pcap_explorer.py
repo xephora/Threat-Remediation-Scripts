@@ -13,12 +13,10 @@ def torrent_artifacts(raw):
         n = int(m[1]); end = m.end() + n
         if 0 < n <= 4096 and end <= len(raw):
             names.add(raw[m.end():end].decode('utf-8', 'backslashreplace'))
-    # Match all alternatives, not only the first capture group.
     queries = {next(g for g in m.groups() if g).decode('ascii') for m in re.finditer(rb'1:q(?:9:(find_node|get_peers)|13:(announce_peer)|4:(ping))', raw)}
     return hashes, names, queries
 
 
-# Candidate signatures; offsets refer to the selected payload, not the frame.
 import sqlite3, base64, urllib.parse
 SIGNATURES = {
     'ZIP': b'PK\x03\x04', 'PDF': b'%PDF-', 'ELF': b'\x7fELF',
@@ -74,8 +72,6 @@ def discover(raw):
             except (ValueError,TypeError): continue
             if len(decoded)>=4 and printable(decoded): yield kind,m.start(),m[0].decode(),decoded.decode('ascii')
 
-
-# USBPcap classic PCAP reader; no external Python dependencies.
 import struct
 
 def usb_records(path):
@@ -284,7 +280,6 @@ def usb_data_explore(path, cache):
     with (root/'bot_commands.tsv').open('w') as f:
         w=csv.DictWriter(f,fieldnames=fields,delimiter='\t');w.writeheader();w.writerows(commands)
     print('BOT commands:',len(commands),'complete:',sum(c['complete'] for c in commands))
-    # Infer block size only from successful READ CAPACITY responses, or explicit user input.
     sizes={}
     for c in commands:
         if c['complete'] and c['opcode']==0x25 and c['actual']>=8:
@@ -312,7 +307,6 @@ def usb_data_explore(path, cache):
                 for c,lba,count in selected:
                     f.seek(lba*size);f.write((root/c['file']).read_bytes());idx.write(f"{c['packet']}\t{lba}\t{count}\t{size}\n")
             print('Sparse image:',root/(stem+'.img'),'extents:',len(selected),'(later overlapping transfers win; holes are unknown)')
-    # Conservative carving: only bounded, structurally terminated PNG and JPEG candidates.
     with (root/'carved.tsv').open('w') as idx:
         idx.write('source\toffset\tlength\tfile\n')
         for src in sorted(root.glob('stream_*.bin')):
@@ -491,7 +485,6 @@ def main():
                                 if re.fullmatch(r'[0-9a-f]{40}',h):hs.add(h)
                             for h in sorted(hs):
                                 counts_h[h]+=1
-                                # Only associate names when one hash is present in this packet.
                                 linked=ns if len(hs)==1 else set()
                                 names_h[h].update(linked); types_h[h].update(qs)
                                 writer.writerow([h,r.get('frame.number'),r.get('ip.src') or r.get('ipv6.src'),r.get('ip.dst') or r.get('ipv6.dst'),r.get('udp.srcport'),r.get('udp.dstport'),','.join(sorted(qs)),repr(sorted(linked))])
