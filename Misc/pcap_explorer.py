@@ -30,7 +30,7 @@ SIGNATURES = {
 PATTERNS = {
     'URL': rb'https?://[^\x00-\x20<>"\x7f-\xff]{3,512}',
     'Email': rb'[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,24}',
-    'Flag': rb'(?:academy|picoCTF|HTB|flag|CTF)\{[ -~]{1,200}?\}',
+    'Flag': rb'(?:academy|picoCTF|HTB|flag|CTF)\{[ -~]{1,200}?\}', # test cases were against CTF challenges :)
     'HTTP header': rb'(?:Host|User-Agent|Authorization|Cookie|Content-Type|Location):[ \t]*[^\r\n\x00]{1,512}',
     'HTTP request': rb'(?:GET|POST|PUT|DELETE|HEAD|PATCH|OPTIONS) /[ -~]{0,512} HTTP/1\.[01]',
     'HTTP response': rb'HTTP/1\.[01] [0-9]{3}[^\r\n]{0,100}',
