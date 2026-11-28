@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
+"""Offline, lazy PCAP explorer. Requires tshark; capinfos/strings optional."""
 import argparse, collections, csv, hashlib, os, re, shutil, subprocess, sys, tempfile
 from pathlib import Path
+
+csv.field_size_limit(256 * 1024 * 1024)
 
 PROFILES = {'dns':'dns.qry.name dns.a dns.aaaa dns.cname', 'http':'http.host http.request.method http.request.uri http.response.code http.user_agent', 'tls':'tls.handshake.extensions_server_name tls.handshake.type tls.record.version', 'bittorrent':'bittorrent.info_hash bittorrent.peer_id', 'bt-dht':'udp.payload', 'smb2':'smb2.filename smb2.cmd', 'ftp':'ftp.request.command ftp.request.arg', 'smtp':'smtp.req.command smtp.req.parameter', 'arp':'arp.src.proto_ipv4 arp.dst.proto_ipv4', 'icmp':'icmp.type data.data', 'data':'data.data'}
 
@@ -16,7 +19,6 @@ def torrent_artifacts(raw):
     queries = {next(g for g in m.groups() if g).decode('ascii') for m in re.finditer(rb'1:q(?:9:(find_node|get_peers)|13:(announce_peer)|4:(ping))', raw)}
     return hashes, names, queries
 
-
 import sqlite3, base64, urllib.parse
 SIGNATURES = {
     'ZIP': b'PK\x03\x04', 'PDF': b'%PDF-', 'ELF': b'\x7fELF',
@@ -30,7 +32,7 @@ SIGNATURES = {
 PATTERNS = {
     'URL': rb'https?://[^\x00-\x20<>"\x7f-\xff]{3,512}',
     'Email': rb'[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,24}',
-    'Flag': rb'(?:academy|picoCTF|HTB|flag|CTF)\{[ -~]{1,200}?\}', # test cases were against CTF challenges :)
+    'Flag': rb'(?:academy|picoCTF|HTB|flag|CTF)\{[ -~]{1,200}?\}',
     'HTTP header': rb'(?:Host|User-Agent|Authorization|Cookie|Content-Type|Location):[ \t]*[^\r\n\x00]{1,512}',
     'HTTP request': rb'(?:GET|POST|PUT|DELETE|HEAD|PATCH|OPTIONS) /[ -~]{0,512} HTTP/1\.[01]',
     'HTTP response': rb'HTTP/1\.[01] [0-9]{3}[^\r\n]{0,100}',
@@ -307,6 +309,7 @@ def usb_data_explore(path, cache):
                 for c,lba,count in selected:
                     f.seek(lba*size);f.write((root/c['file']).read_bytes());idx.write(f"{c['packet']}\t{lba}\t{count}\t{size}\n")
             print('Sparse image:',root/(stem+'.img'),'extents:',len(selected),'(later overlapping transfers win; holes are unknown)')
+    # Conservative carving: only bounded, structurally terminated PNG and JPEG candidates.
     with (root/'carved.tsv').open('w') as idx:
         idx.write('source\toffset\tlength\tfile\n')
         for src in sorted(root.glob('stream_*.bin')):
@@ -328,6 +331,92 @@ def usb_data_explore(path, cache):
                         name=f'{src.stem}_{start}.{ext}';(root/name).write_bytes(data[start:end]);idx.write(f'{src.name}\t{start}\t{end-start}\t{name}\n')
     for issue in issues:print(issue)
     print('Evidence directory:',root,'\nRaw bulk streams may contain serial data; inspect with strings or xxd. Control streams are raw, not decoded serial protocols.')
+
+
+def dns_decode(label, encoding):
+    """Strict, canonical decoding; preserve case for Base64."""
+    try:
+        b = label.encode('ascii')
+        if encoding == 'hex':
+            return bytes.fromhex(label) if re.fullmatch(r'(?:[0-9a-fA-F]{2})+', label) else None
+        if encoding == 'base32':
+            if not re.fullmatch(rb'[A-Z2-7]+=*', b.upper()): return None
+            raw = base64.b32decode(b.upper().rstrip(b'=') + b'=' * (-len(b.rstrip(b'=')) % 8))
+            return raw if base64.b32encode(raw).rstrip(b'=') == b.upper().rstrip(b'=') else None
+        alt = b'-_' if encoding == 'base64url' else None
+        alphabet = rb'[A-Za-z0-9_-]+=*' if alt else rb'[A-Za-z0-9+/]+=*'
+        if not re.fullmatch(alphabet, b): return None
+        raw = base64.b64decode(b.rstrip(b'=') + b'=' * (-len(b.rstrip(b'=')) % 4), altchars=alt, validate=True)
+        return raw if base64.b64encode(raw, altchars=alt).rstrip(b'=') == b.rstrip(b'=') else None
+    except (ValueError, UnicodeError):
+        return None
+
+
+def dns_reconstruct(rows, root, keyword=''):
+    """Rows are (frame, label); keep every occurrence and export hypotheses."""
+    root.mkdir(parents=True, exist_ok=True)
+    flag_rx = re.compile(rb'(?:academy|picoCTF|HTB|flag|CTF)\{[A-Za-z0-9_@.!:+/=-]{1,256}\}', re.I)
+    for encoding in ('base64', 'base64url', 'hex', 'base32'):
+        decoded = [(n, label, dns_decode(label, encoding)) for n, label in rows]
+        valid = [(n,l,b) for n,l,b in decoded if b]
+        if not valid: continue
+        stem = root / encoding
+        raw = b''.join(b for n,l,b in valid)
+        text = b''.join(b for n,l,b in valid if printable(b))
+        clean = b''.join(b for n,l,b in valid if re.fullmatch(rb'[A-Za-z0-9_{}@.!:+/=-]+', b))
+        with stem.with_suffix('.tsv').open('w') as f:
+            w = csv.writer(f, delimiter='\t'); w.writerow(['frame','label','decoded_hex','printable','decoded_repr'])
+            for n,l,b in decoded:
+                w.writerow([n,l,b.hex() if b is not None else '',bool(b and printable(b)),repr(b)])
+        print(f'\n{encoding}: {len(valid)}/{len(rows)} decoded fragments')
+        for mode, data in [('raw',raw),('printable',text),('flagchars',clean)]:
+            dest = root / f'{encoding}_{mode}.bin'; dest.write_bytes(data)
+            hits = list(dict.fromkeys(m.group() for m in flag_rx.finditer(data)))
+            if keyword:
+                hits.extend(m.group() for m in re.finditer(rb'[ -~]{1,512}',data) if keyword.lower().encode() in m.group().lower())
+            for hit in dict.fromkeys(hits): print(f'  [{mode} candidate] {hit.decode("ascii", "backslashreplace")}')
+            (root / f'{encoding}_{mode}_strings.txt').write_text('\n'.join(m.group().decode('ascii') for m in re.finditer(rb'[ -~]{4,}',data))+'\n')
+        print('  Printable reconstruction preview:',repr(text[:500]))
+    print('Evidence and candidate reconstructions:',root)
+    print('Filtered reconstructions are hypotheses; noise, repeated queries and missing packets can alter them.')
+
+
+def dns_explore(path, cache, ask):
+    groups = collections.defaultdict(list)
+    with path.open(errors='replace') as f:
+        for r in csv.DictReader(f, delimiter='\t'):
+            src = r.get('ip.src') or r.get('ipv6.src') or 'unknown'
+            for name in (r.get('dns.qry.name') or '').split(','):
+                labels = name.rstrip('.').split('.')
+                if len(labels) < 3: continue
+                groups[(src, '.'.join(labels[1:]).lower())].append((r.get('frame.number'), labels[0]))
+    ranked = []
+    for key, rows in groups.items():
+        unique = set(l for n,l in rows)
+        encoded = sum(any(dns_decode(l,e) is not None for e in ('base64','base64url','hex','base32')) for l in unique)
+        special = sum(bool(re.search(r'[+/=]',l)) for l in unique)
+        score = encoded + 3*special
+        ranked.append((score,key,rows,len(unique),encoded,special))
+    ranked.sort(key=lambda x: (-x[0], x[1]))
+    if not ranked: print('No DNS query subdomains found.'); return
+    print('\nDNS EXFILTRATION CANDIDATES (heuristic ranking, not proof)')
+    for i,(_, (src,domain),rows,unique,encoded,special) in enumerate(ranked[:50],1):
+        print(f'{i:3} {src} | {domain} | queries={len(rows)} unique={unique} decodable={encoded} special={special}')
+    s = ask('Domain number [1], or b to return: ') or '1'
+    if not s.isdigit() or not 1 <= int(s) <= min(50,len(ranked)): return
+    _,key,rows,*_ = ranked[int(s)-1]
+    keyword = ask('Optional search keyword (Enter for standard flag patterns): ')
+    root = cache / ('dns_exfil_'+hashlib.sha256(repr(key).encode()).hexdigest()[:12])
+    root.mkdir(exist_ok=True)
+    with (root/'queries.tsv').open('w') as f:
+        w=csv.writer(f,delimiter='\t'); w.writerow(['frame','source','domain','label']); w.writerows((n,*key,l) for n,l in rows)
+    dns_reconstruct(rows,root,keyword)
+    seen=set(); unique_rows=[]
+    for n,l in rows:
+        if l not in seen: unique_rows.append((n,l)); seen.add(l)
+    if len(unique_rows)!=len(rows):
+        print('\nAlternative reconstruction: first occurrence of each label only')
+        dns_reconstruct(unique_rows,root/'deduplicated',keyword)
 
 
 def main():
@@ -413,7 +502,7 @@ def main():
     inventory(a.sample)
     while True:
         print('\nPCAP FORENSIC EXPLORER |',a.file.name,'|',stat.st_size,'bytes')
-        print('1 Capture info   2 Protocol inventory (full)   3 Endpoints\n4 Conversations  5 Explore protocol fields     6 Browse packets\n7 Search bytes   8 Follow stream               9 Export objects\n10 Strings       11 Ethernet ASCII             12 Indicators\n13 BitTorrent    14 Export cached result\n15 Automatic artifact discovery   16 USB forensic explorer   17 USB data reconstruction   Ctrl+C Exit')
+        print('1 Capture info   2 Protocol inventory (full)   3 Endpoints\n4 Conversations  5 Explore protocol fields     6 Browse packets\n7 Search bytes   8 Follow stream               9 Export objects\n10 Strings       11 Ethernet ASCII             12 Indicators\n13 BitTorrent    14 Export cached result\n15 Automatic artifact discovery   16 USB forensic explorer   17 USB data reconstruction\n18 DNS exfiltration detection and reconstruction   Ctrl+C Exit')
         opt=ask('Select: ')
         if opt=='1':
             print(a.file.resolve(),stat.st_size,'bytes');
@@ -515,7 +604,6 @@ def main():
                         if opt=='11':
                             raw=bytes.fromhex(''.join((r.get(k) or '').split(',')[0].replace(':','').replace('0x','') for k in ('eth.dst','eth.src','eth.type','data.data')))
                             if raw and all(32<=b<127 for b in raw):
-                                import base64
                                 msg=raw.decode(); print(r['frame.number'],msg,file=out)
                                 try:
                                     decoded=base64.b64decode(msg[14:],validate=True)
@@ -572,6 +660,11 @@ def main():
                     if ask('Browse packet evidence? [y/N]: ').lower()=='y':view(dest)
         elif opt=='16':usb_explore(a.file,cache)
         elif opt=='17':usb_data_explore(a.file,cache)
+        elif opt=='18':
+            path=query('dns_exfil_queries_v1',common+['dns.qry.name'],'dns.flags.response == 0 && dns.qry.name')
+            if path:
+                try: dns_explore(path,cache,ask)
+                except (csv.Error,OSError) as e: print('DNS analysis failed:',e)
         elif opt=='14':
             paths=sorted(list(cache.glob('*.txt'))+list(cache.glob('*.tsv')))
             for i,path in enumerate(paths,1):print(i,path.name)
@@ -582,4 +675,5 @@ def main():
 
 if __name__=='__main__':
     try:main()
+    except csv.Error as e: print("CSV parsing failed:",e); sys.exit(1)
     except (KeyboardInterrupt,EOFError):print('\nExiting PCAP explorer. Completed cached results retained.');sys.exit(130)
