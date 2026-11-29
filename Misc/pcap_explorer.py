@@ -16,9 +16,12 @@ def torrent_artifacts(raw):
         n = int(m[1]); end = m.end() + n
         if 0 < n <= 4096 and end <= len(raw):
             names.add(raw[m.end():end].decode('utf-8', 'backslashreplace'))
+    # Match all alternatives, not only the first capture group.
     queries = {next(g for g in m.groups() if g).decode('ascii') for m in re.finditer(rb'1:q(?:9:(find_node|get_peers)|13:(announce_peer)|4:(ping))', raw)}
     return hashes, names, queries
 
+
+# Candidate signatures; offsets refer to the selected payload, not the frame.
 import sqlite3, base64, urllib.parse
 SIGNATURES = {
     'ZIP': b'PK\x03\x04', 'PDF': b'%PDF-', 'ELF': b'\x7fELF',
@@ -74,6 +77,8 @@ def discover(raw):
             except (ValueError,TypeError): continue
             if len(decoded)>=4 and printable(decoded): yield kind,m.start(),m[0].decode(),decoded.decode('ascii')
 
+
+# USBPcap classic PCAP reader; no external Python dependencies.
 import struct
 
 def usb_records(path):
@@ -282,6 +287,7 @@ def usb_data_explore(path, cache):
     with (root/'bot_commands.tsv').open('w') as f:
         w=csv.DictWriter(f,fieldnames=fields,delimiter='\t');w.writeheader();w.writerows(commands)
     print('BOT commands:',len(commands),'complete:',sum(c['complete'] for c in commands))
+    # Infer block size only from successful READ CAPACITY responses, or explicit user input.
     sizes={}
     for c in commands:
         if c['complete'] and c['opcode']==0x25 and c['actual']>=8:
@@ -389,6 +395,7 @@ def dns_explore(path, cache, ask):
             for name in (r.get('dns.qry.name') or '').split(','):
                 labels = name.rstrip('.').split('.')
                 if len(labels) < 3: continue
+                # Exact suffix grouping avoids mixing DNS search suffix variants.
                 groups[(src, '.'.join(labels[1:]).lower())].append((r.get('frame.number'), labels[0]))
     ranked = []
     for key, rows in groups.items():
@@ -411,12 +418,113 @@ def dns_explore(path, cache, ask):
     with (root/'queries.tsv').open('w') as f:
         w=csv.writer(f,delimiter='\t'); w.writerow(['frame','source','domain','label']); w.writerows((n,*key,l) for n,l in rows)
     dns_reconstruct(rows,root,keyword)
+    # Separate deduplicated hypothesis; original evidence is never discarded.
     seen=set(); unique_rows=[]
     for n,l in rows:
         if l not in seen: unique_rows.append((n,l)); seen.add(l)
     if len(unique_rows)!=len(rows):
         print('\nAlternative reconstruction: first occurrence of each label only')
         dns_reconstruct(unique_rows,root/'deduplicated',keyword)
+
+
+def image_carve(data):
+    """Bounded structural carving; candidates are not proof of valid images."""
+    for m in re.finditer(rb'BM|\x89PNG\r\n\x1a\n|\xff\xd8\xff|GIF8[79]a|RIFF', data):
+        s=m.start(); end=None; ext=None
+        if m[0]==b'BM' and s+54<=len(data):
+            size,=struct.unpack_from('<I',data,s+2); off,dib=struct.unpack_from('<II',data,s+10)
+            if dib in (40,52,56,108,124) and 14+dib<=off<size and s+size<=len(data):
+                w,h,planes,bpp=struct.unpack_from('<iiHH',data,s+18)
+                if w>0 and h and planes==1 and bpp in (1,4,8,16,24,32): end=s+size; ext='bmp'
+        elif m[0].startswith(b'\x89PNG'):
+            pos=s+8
+            while pos+12<=len(data):
+                n,typ=struct.unpack_from('>I4s',data,pos); nxt=pos+12+n
+                if nxt>len(data) or (pos==s+8 and (typ!=b'IHDR' or n!=13)): break
+                if typ==b'IEND' and n==0: end=nxt; ext='png'; break
+                pos=nxt
+        elif m[0]==b'\xff\xd8\xff':
+            e=data.find(b'\xff\xd9',s+3)
+            if e>=0: end=e+2; ext='jpg'
+        elif m[0]==b'RIFF' and data[s+8:s+12]==b'WEBP' and s+12<=len(data):
+            end=s+8+struct.unpack_from('<I',data,s+4)[0]; ext='webp'
+        if ext and end and s<end<=len(data): yield s,end,ext
+
+
+def tftp_recover_images(path, dest):
+    """Associate RRQ/WRQ with dynamic server TID, then reconstruct ordered DATA."""
+    pending={}; active={}; sessions=[]
+    with path.open(errors='replace') as f:
+        for r in csv.DictReader(f,delimiter='\t'):
+            try:
+                raw=bytes.fromhex(r['udp.payload'].replace(':','')); n=int(r['frame.number'])
+                src=(r.get('ip.src') or r.get('ipv6.src'),int(r['udp.srcport']))
+                dst=(r.get('ip.dst') or r.get('ipv6.dst'),int(r['udp.dstport']))
+            except (ValueError,KeyError,TypeError): continue
+            if len(raw)<2: continue
+            op=int.from_bytes(raw[:2],'big')
+            if op in (1,2) and dst[1]==69:
+                parts=raw[2:].split(b'\0')
+                if len(parts)<3: continue
+                key=(src,dst[0]); old=pending.get(key)
+                if old and old['request']==raw: continue
+                c=dict(frame=n,name=parts[0].decode('utf8','replace'),request=raw,op=op,client=src,server=dst[0],size=512,expected=1,data=bytearray(),last=None,done=False,issue='',duplicates=0)
+                pending[key]=c; sessions.append(c); continue
+            c=active.get((src,dst)) or active.get((dst,src))
+            if not c:
+                c=pending.get((dst,src[0]))
+                if not c or op not in (3,4,5,6): continue
+                pending.pop((dst,src[0]),None); active[(src,dst)]=c; c['tid']=src
+            if op==6 and src==c.get('tid'):
+                opts=raw[2:].rstrip(b'\0').split(b'\0')
+                for k,v in zip(opts[::2],opts[1::2]):
+                    if k.lower()==b'blksize' and v.isdigit() and 8<=int(v)<=65464: c['size']=int(v)
+            if op==5: c['issue']='TFTP error'; continue
+            if op!=3 or len(raw)<4 or src!=(c['tid'] if c['op']==1 else c['client']): continue
+            if raw==c['last']: c['duplicates']+=1; continue
+            if c['done'] or c['issue']: continue
+            block=int.from_bytes(raw[2:4],'big'); payload=raw[4:]
+            if block!=c['expected']: c['issue']=f'block gap: expected {c["expected"]}, got {block} at frame {n}'; continue
+            if len(payload)>c['size'] or len(c['data'])+len(payload)>128*1024**2: c['issue']='block or size limit'; continue
+            c['data'].extend(payload); c['last']=raw; c['expected']=(block+1)%65536; c['done']=len(payload)<c['size']
+    for c in sessions:
+        if not c['data']: continue
+        name=re.sub(r'[^A-Za-z0-9._-]','_',c['name'].split('/')[-1])[:120] or 'unnamed'
+        p=dest/f'{c["frame"]}_{name}'
+        if not c['done'] or c['issue']: p=p.with_name(p.name+'.partial')
+        p.write_bytes(c['data']); print('TFTP:',p.name,len(c['data']),'bytes',c['issue'] or ('final DATA seen' if c['done'] else 'incomplete'))
+    return sessions
+
+
+def image_explore(base,run,query,cache):
+    root=Path(tempfile.mkdtemp(prefix='images_',dir=cache)); objects=root/'objects'; objects.mkdir(); images=root/'recovered'; images.mkdir()
+    for proto in ('http','tftp','smb','imf'):
+        dest=objects/proto; dest.mkdir()
+        run(base+['-q','--export-objects',f'{proto},{dest}'],'image_export_'+proto,False)
+    path=query('image_tftp_v1',['frame.number','ip.src','ipv6.src','ip.dst','ipv6.dst','udp.srcport','udp.dstport','udp.payload'],'tftp')
+    if path:
+        dest=objects/'tftp_manual'; dest.mkdir(); tftp_recover_images(path,dest)
+    seen=set()
+    with (root/'manifest.tsv').open('w') as f:
+        writer=csv.writer(f,delimiter='\t'); writer.writerow(['source','offset','length','sha256','image'])
+        def scan(data,source):
+            for s,e,ext in image_carve(data):
+                blob=data[s:e]; digest=hashlib.sha256(blob).hexdigest(); name=digest[:24]+'.'+ext
+                if digest not in seen:
+                    (images/name).write_bytes(blob); seen.add(digest); print('Image candidate:',name,len(blob),'bytes')
+                writer.writerow([source,s,len(blob),digest,name])
+        for p in objects.rglob('*'):
+            if p.is_file() and not p.is_symlink() and p.stat().st_size<=128*1024**2: scan(p.read_bytes(),str(p.relative_to(root)))
+        path=query('image_packet_payloads_v1',['frame.number','tcp.payload','udp.payload','data.data'],'tcp.payload || udp.payload || data.data')
+        if path:
+            with path.open(errors='replace') as src:
+                for r in csv.DictReader(src,delimiter='\t'):
+                    for k in ('tcp.payload','udp.payload','data.data'):
+                        for value in (r.get(k) or '').split(','):
+                            try: data=bytes.fromhex(value.replace(':',''))
+                            except ValueError: continue
+                            if data: scan(data,'frame '+r['frame.number']+' '+k)
+    print('Unique image candidates:',len(seen),'Evidence:',root)
 
 
 def main():
@@ -502,7 +610,7 @@ def main():
     inventory(a.sample)
     while True:
         print('\nPCAP FORENSIC EXPLORER |',a.file.name,'|',stat.st_size,'bytes')
-        print('1 Capture info   2 Protocol inventory (full)   3 Endpoints\n4 Conversations  5 Explore protocol fields     6 Browse packets\n7 Search bytes   8 Follow stream               9 Export objects\n10 Strings       11 Ethernet ASCII             12 Indicators\n13 BitTorrent    14 Export cached result\n15 Automatic artifact discovery   16 USB forensic explorer   17 USB data reconstruction\n18 DNS exfiltration detection and reconstruction   Ctrl+C Exit')
+        print('1 Capture info   2 Protocol inventory (full)   3 Endpoints\n4 Conversations  5 Explore protocol fields     6 Browse packets\n7 Search bytes   8 Follow stream               9 Export objects\n10 Strings       11 Ethernet ASCII             12 Indicators\n13 BitTorrent    14 Export cached result\n15 Automatic artifact discovery   16 USB forensic explorer   17 USB data reconstruction\n18 DNS exfiltration detection and reconstruction\n19 Image detection and extraction   Ctrl+C Exit')
         opt=ask('Select: ')
         if opt=='1':
             print(a.file.resolve(),stat.st_size,'bytes');
@@ -536,7 +644,9 @@ def main():
             print('Supported exporters:'); subprocess.run(['tshark','--export-objects','help'])
             t=ask('Exporter name: ')
             if re.fullmatch(r'[a-zA-Z0-9_-]+',t):
-                dest=Path(tempfile.mkdtemp(prefix=t+'_',dir=root)); run(base+['-q','--export-objects',f'{t},{dest}'],'objects',False); print('Objects:',dest)
+                dest=Path(tempfile.mkdtemp(prefix=t+'_',dir=root)); result=run(base+['-q','--export-objects',f'{t},{dest}'],'objects',False)
+                if result: print('Objects:',dest)
+                else: print('Export failed; output may be incomplete:',dest)
         elif opt in ('10','12'):
             if not shutil.which('strings'):print('Install binutils');continue
             path=run(['strings','-a','-n','6',str(a.file.resolve())],'strings')
@@ -574,6 +684,7 @@ def main():
                                 if re.fullmatch(r'[0-9a-f]{40}',h):hs.add(h)
                             for h in sorted(hs):
                                 counts_h[h]+=1
+                                # Only associate names when one hash is present in this packet.
                                 linked=ns if len(hs)==1 else set()
                                 names_h[h].update(linked); types_h[h].update(qs)
                                 writer.writerow([h,r.get('frame.number'),r.get('ip.src') or r.get('ipv6.src'),r.get('ip.dst') or r.get('ipv6.dst'),r.get('udp.srcport'),r.get('udp.dstport'),','.join(sorted(qs)),repr(sorted(linked))])
@@ -665,6 +776,9 @@ def main():
             if path:
                 try: dns_explore(path,cache,ask)
                 except (csv.Error,OSError) as e: print('DNS analysis failed:',e)
+        elif opt=='19':
+            try: image_explore(base,run,query,cache)
+            except (OSError,csv.Error,ValueError) as e: print('Image analysis failed:',e)
         elif opt=='14':
             paths=sorted(list(cache.glob('*.txt'))+list(cache.glob('*.tsv')))
             for i,path in enumerate(paths,1):print(i,path.name)
