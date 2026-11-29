@@ -16,12 +16,9 @@ def torrent_artifacts(raw):
         n = int(m[1]); end = m.end() + n
         if 0 < n <= 4096 and end <= len(raw):
             names.add(raw[m.end():end].decode('utf-8', 'backslashreplace'))
-    # Match all alternatives, not only the first capture group.
     queries = {next(g for g in m.groups() if g).decode('ascii') for m in re.finditer(rb'1:q(?:9:(find_node|get_peers)|13:(announce_peer)|4:(ping))', raw)}
     return hashes, names, queries
 
-
-# Candidate signatures; offsets refer to the selected payload, not the frame.
 import sqlite3, base64, urllib.parse
 SIGNATURES = {
     'ZIP': b'PK\x03\x04', 'PDF': b'%PDF-', 'ELF': b'\x7fELF',
@@ -77,8 +74,6 @@ def discover(raw):
             except (ValueError,TypeError): continue
             if len(decoded)>=4 and printable(decoded): yield kind,m.start(),m[0].decode(),decoded.decode('ascii')
 
-
-# USBPcap classic PCAP reader; no external Python dependencies.
 import struct
 
 def usb_records(path):
@@ -287,7 +282,6 @@ def usb_data_explore(path, cache):
     with (root/'bot_commands.tsv').open('w') as f:
         w=csv.DictWriter(f,fieldnames=fields,delimiter='\t');w.writeheader();w.writerows(commands)
     print('BOT commands:',len(commands),'complete:',sum(c['complete'] for c in commands))
-    # Infer block size only from successful READ CAPACITY responses, or explicit user input.
     sizes={}
     for c in commands:
         if c['complete'] and c['opcode']==0x25 and c['actual']>=8:
@@ -315,7 +309,6 @@ def usb_data_explore(path, cache):
                 for c,lba,count in selected:
                     f.seek(lba*size);f.write((root/c['file']).read_bytes());idx.write(f"{c['packet']}\t{lba}\t{count}\t{size}\n")
             print('Sparse image:',root/(stem+'.img'),'extents:',len(selected),'(later overlapping transfers win; holes are unknown)')
-    # Conservative carving: only bounded, structurally terminated PNG and JPEG candidates.
     with (root/'carved.tsv').open('w') as idx:
         idx.write('source\toffset\tlength\tfile\n')
         for src in sorted(root.glob('stream_*.bin')):
@@ -337,7 +330,6 @@ def usb_data_explore(path, cache):
                         name=f'{src.stem}_{start}.{ext}';(root/name).write_bytes(data[start:end]);idx.write(f'{src.name}\t{start}\t{end-start}\t{name}\n')
     for issue in issues:print(issue)
     print('Evidence directory:',root,'\nRaw bulk streams may contain serial data; inspect with strings or xxd. Control streams are raw, not decoded serial protocols.')
-
 
 def dns_decode(label, encoding):
     """Strict, canonical decoding; preserve case for Base64."""
@@ -395,7 +387,6 @@ def dns_explore(path, cache, ask):
             for name in (r.get('dns.qry.name') or '').split(','):
                 labels = name.rstrip('.').split('.')
                 if len(labels) < 3: continue
-                # Exact suffix grouping avoids mixing DNS search suffix variants.
                 groups[(src, '.'.join(labels[1:]).lower())].append((r.get('frame.number'), labels[0]))
     ranked = []
     for key, rows in groups.items():
@@ -418,7 +409,6 @@ def dns_explore(path, cache, ask):
     with (root/'queries.tsv').open('w') as f:
         w=csv.writer(f,delimiter='\t'); w.writerow(['frame','source','domain','label']); w.writerows((n,*key,l) for n,l in rows)
     dns_reconstruct(rows,root,keyword)
-    # Separate deduplicated hypothesis; original evidence is never discarded.
     seen=set(); unique_rows=[]
     for n,l in rows:
         if l not in seen: unique_rows.append((n,l)); seen.add(l)
@@ -526,6 +516,131 @@ def image_explore(base,run,query,cache):
                             if data: scan(data,'frame '+r['frame.number']+' '+k)
     print('Unique image candidates:',len(seen),'Evidence:',root)
 
+def data_explore(query, cache, ask):
+    """Bounded offline payload and numeric-header candidate reconstruction."""
+    import json, codecs, zlib
+    cols = 'frame.number ip.src ipv6.src eth.src ip.dst ipv6.dst eth.dst tcp.stream udp.stream tcp.srcport tcp.dstport udp.srcport udp.dstport tcp.seq_raw ip.id ip.ttl frame.len udp.length tcp.payload udp.payload data.data'.split()
+    path = query('data_discovery_v1', cols)
+    if not path: return
+    out = Path(tempfile.mkdtemp(prefix='data_analysis_', dir=cache))
+    keyword = ask('Search keywords (comma separated; blank = flag patterns only): ')
+    terms = [x.strip().lower() for x in keyword.split(',') if x.strip()]
+    limit = 32 * 1024 * 1024
+    groups = {}; headers = {}; skipped = 0; capped = 0
+    def add(key, raw, frame):
+        nonlocal capped
+        if key not in groups:
+            if len(groups) >= 10000: capped += 1; return
+            groups[key] = [bytearray(), []]
+        buf, frames = groups[key]
+        if len(buf)+len(raw)>limit: capped += 1; return
+        frames.append((frame,len(buf),len(raw))); buf.extend(raw)
+    def first(r,k): return (r.get(k) or '').split(',')[0]
+    with path.open(errors='replace') as f, (out/'packets.tsv').open('w') as evidence:
+        w=csv.writer(evidence,delimiter='\t'); w.writerow(['frame','source','destination','protocol','sport','dport','payload_hex'])
+        for r in csv.DictReader(f,delimiter='\t'):
+            frame=first(r,'frame.number'); src=first(r,'ip.src') or first(r,'ipv6.src') or first(r,'eth.src'); dst=first(r,'ip.dst') or first(r,'ipv6.dst') or first(r,'eth.dst')
+            proto='tcp' if first(r,'tcp.srcport') else 'udp' if first(r,'udp.srcport') else 'other'
+            sp=first(r,proto+'.srcport'); dp=first(r,proto+'.dstport'); stream=first(r,proto+'.stream')
+            field=next((k for k in (proto+'.payload','data.data') if r.get(k)),None)
+            if field:
+                for h in r[field].split(','):
+                    try: raw=bytes.fromhex(h.replace(':',''))
+                    except ValueError: skipped+=1; continue
+                    if not raw: continue
+                    w.writerow([frame,src,dst,proto,sp,dp,raw.hex()])
+                    add(('flow',proto,src,dst,sp,dp,stream),raw,frame)
+                    if proto=='udp':
+                        add(('sender',proto,src,sp,dp),raw,frame)
+                        add(('receiver',proto,dst,dp),raw,frame)
+                        add(('service',proto,sp,dp),raw,frame)
+            if proto in ('udp','tcp'):
+                if field and any(h.replace(':','').lower() in ('7374617274','656e64') for h in r[field].split(',')): continue
+                for field, key in [(proto+'.srcport',(proto,src,dst,dp)),(proto+'.dstport',(proto,src,dst,sp)),('ip.id',(proto,src,dst)),('ip.ttl',(proto,src,dst)),('frame.len',(proto,src,dst)),('udp.length',(proto,src,dst))]:
+                    try: n=int(first(r,field),0)
+                    except ValueError: continue
+                    k=(field,)+key
+                    if k not in headers and len(headers)>=10000: capped+=1; continue
+                    seq=headers.setdefault(k,[])
+                    if len(seq)<1000000: seq.append((frame,n))
+                    else: capped+=1
+    flag=re.compile(rb'[A-Za-z][A-Za-z0-9_]{1,30}\{[^\x00-\x20{}]{1,200}\}')
+    manifest=(out/'manifest.jsonl').open('w'); hits=(out/'matches.txt').open('w'); readable=(out/'readable.txt').open('w')
+    count=0; matches=0
+    def save(key,raw,frames,method):
+        nonlocal count,matches
+        count+=1; name=f'{count:06d}_{method}.bin'; (out/name).write_bytes(raw)
+        manifest.write(json.dumps(dict(file=name,group=key,method=method,size=len(raw),sha256=hashlib.sha256(raw).hexdigest(),first_frame=frames[0][0] if frames else None))+'\n')
+        with (out/(name+'.frames.tsv')).open('w') as f:
+            csv.writer(f,delimiter='\t').writerows(frames)
+        candidates=[]
+        for m in re.finditer(rb'[\x20-\x7e]{4,}',raw):
+            s=m.group().decode('ascii'); readable.write(f'{name} offset={m.start()} {s}\n')
+        for m in flag.finditer(raw): candidates.append((m.start(),m.group().decode('ascii','replace')))
+        low=raw.lower()
+        for term in terms:
+            needle=term.encode('utf-8'); pos=0
+            while True:
+                pos=low.find(needle,pos)
+                if pos<0: break
+                candidates.append((pos,repr(raw[max(0,pos-40):pos+len(needle)+80]))); pos+=len(needle)
+        for offset,s in dict.fromkeys(candidates):
+            matches+=1; line=f'{name} offset={offset} {s} | {key}'
+            hits.write(line+'\n')
+            if matches<=100: print('[match]',line[:500])
+    def variants(raw):
+        seen={hashlib.sha256(raw).digest()}; queue=[(raw,'raw',0)]; emitted=0
+        while queue and emitted<64:
+            b,method,depth=queue.pop(0)
+            if depth>=2 or len(b)>limit: continue
+            opts=[]
+            if b'\0' in b:
+                for enc in ('utf-16le','utf-16be'):
+                    for shift in (0,1):
+                        try:
+                            t=b[shift:len(b)-(len(b)-shift)%2].decode(enc).strip('\0')
+                            if t and sum(c.isprintable() and ord(c)<128 for c in t)/len(t)>.8: opts.append((t.encode(),enc+str(shift)))
+                        except UnicodeError: pass
+            if b and sum(32<=x<=126 or x in (9,10,13) for x in b)/len(b)>.85:
+                opts.extend([(b[::-1],'reverse'),(codecs.decode(b.decode('ascii','replace'),'rot_13').encode(),'rot13')])
+                compact=re.sub(rb'\s+',b'',b)
+                tokens=[compact]+[m.group() for m in re.finditer(rb'[A-Za-z0-9+/_=-]{12,}',b)][:32]
+                for t in tokens:
+                    if len(t)>=8 and len(t)%2==0 and re.fullmatch(rb'[0-9a-fA-F]+',t): opts.append((bytes.fromhex(t.decode()),'hex'))
+                    if len(t)>=8 and re.fullmatch(rb'[A-Za-z0-9+/_-]+={0,2}',t):
+                        try: opts.append((base64.b64decode(t+b'='*(-len(t)%4),altchars=b'-_',validate=True),'base64'))
+                        except ValueError: pass
+                if re.search(rb'%[0-9a-fA-F]{2}',b): opts.append((urllib.parse.unquote_to_bytes(b),'url'))
+            if b.startswith(b'\x1f\x8b') or b[:1]==b'x':
+                try:
+                    d=zlib.decompressobj(47); v=d.decompress(b,limit+1)
+                    if d.eof and len(v)<=limit: opts.append((v,'inflate'))
+                except zlib.error: pass
+            for v,m in opts:
+                h=hashlib.sha256(v).digest()
+                if not v or len(v)>limit or h in seen: continue
+                seen.add(h); emitted+=1; tag=method+'_'+m; yield v,tag
+                queue.append((v,tag,depth+1))
+                if emitted>=64: break
+    try:
+        for key,(buf,frames) in groups.items():
+            raw=bytes(buf); save(key,raw,frames,'raw')
+            for v,m in variants(raw): save(key,v,frames,m)
+        for key,seq in headers.items():
+            if len(seq)<5: continue
+            vals=[n for _,n in seq]; unique=set(vals)
+            if len(unique)<4 or max(vals)-min(vals)>94: continue
+            offsets=set(range(max(0,max(vals)-126),min(vals)-32+1))
+            for offset in sorted(offsets):
+                raw=bytes(n-offset for n in vals)
+                if offset%1000 and not flag.search(raw) and not any(t.encode() in raw.lower() for t in terms): continue
+                save(key,raw,[(f,i,1) for i,(f,n) in enumerate(seq)],'offset_'+str(offset))
+    finally:
+        manifest.close(); hits.close(); readable.close()
+    print(f'[+] {count} artifacts, {matches} matches; skipped malformed={skipped}, limit skips={capped}')
+    print('[+] Evidence:',out)
+    print('[!] TCP payloads are capture-order candidates, not sequence-aware reassembly. Decoded frame maps refer to parent raw data.')
+
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
@@ -610,7 +725,7 @@ def main():
     inventory(a.sample)
     while True:
         print('\nPCAP FORENSIC EXPLORER |',a.file.name,'|',stat.st_size,'bytes')
-        print('1 Capture info   2 Protocol inventory (full)   3 Endpoints\n4 Conversations  5 Explore protocol fields     6 Browse packets\n7 Search bytes   8 Follow stream               9 Export objects\n10 Strings       11 Ethernet ASCII             12 Indicators\n13 BitTorrent    14 Export cached result\n15 Automatic artifact discovery   16 USB forensic explorer   17 USB data reconstruction\n18 DNS exfiltration detection and reconstruction\n19 Image detection and extraction   Ctrl+C Exit')
+        print('1 Capture info   2 Protocol inventory (full)   3 Endpoints\n4 Conversations  5 Explore protocol fields     6 Browse packets\n7 Search bytes   8 Follow stream               9 Export objects\n10 Strings       11 Ethernet ASCII             12 Indicators\n13 BitTorrent    14 Export cached result\n15 Automatic artifact discovery   16 USB forensic explorer   17 USB data reconstruction\n18 DNS exfiltration detection and reconstruction\n19 Image detection and extraction\n20 Automatic data extraction and decoding   Ctrl+C Exit')
         opt=ask('Select: ')
         if opt=='1':
             print(a.file.resolve(),stat.st_size,'bytes');
@@ -684,7 +799,6 @@ def main():
                                 if re.fullmatch(r'[0-9a-f]{40}',h):hs.add(h)
                             for h in sorted(hs):
                                 counts_h[h]+=1
-                                # Only associate names when one hash is present in this packet.
                                 linked=ns if len(hs)==1 else set()
                                 names_h[h].update(linked); types_h[h].update(qs)
                                 writer.writerow([h,r.get('frame.number'),r.get('ip.src') or r.get('ipv6.src'),r.get('ip.dst') or r.get('ipv6.dst'),r.get('udp.srcport'),r.get('udp.dstport'),','.join(sorted(qs)),repr(sorted(linked))])
@@ -779,6 +893,9 @@ def main():
         elif opt=='19':
             try: image_explore(base,run,query,cache)
             except (OSError,csv.Error,ValueError) as e: print('Image analysis failed:',e)
+        elif opt=='20':
+            try: data_explore(query,cache,ask)
+            except (OSError,csv.Error,ValueError) as e: print('Data analysis failed:',e)
         elif opt=='14':
             paths=sorted(list(cache.glob('*.txt'))+list(cache.glob('*.tsv')))
             for i,path in enumerate(paths,1):print(i,path.name)
